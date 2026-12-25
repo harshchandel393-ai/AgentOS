@@ -2,6 +2,7 @@
 from app.models.base import Base
 from app.models.organization import Organization
 from app.models.organization_membership import OrganizationMembership
+from app.models.permission_grant import PermissionGrant
 from app.models.tool import Tool
 from app.models.user import User
 
@@ -10,6 +11,7 @@ __all__ = [
     "Base",
     "Organization",
     "OrganizationMembership",
+    "PermissionGrant",
     "Tool",
     "User",
 ]
