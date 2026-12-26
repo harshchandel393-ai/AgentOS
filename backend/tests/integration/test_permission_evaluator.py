@@ -1,5 +1,4 @@
-
-import uuid
+﻿import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -8,10 +7,12 @@ from sqlalchemy import select
 from app.models.agent import Agent
 from app.models.organization import Organization
 from app.models.permission_grant import PermissionGrant
+from app.models.policy import Policy
 from app.models.tool import Tool
 from app.models.user import User
 from app.services.permission_engine import Effect, Request
 from app.services.permission_service.evaluator import (
+    _policy_to_rule,
     evaluate_agent_permission,
 )
 
@@ -92,13 +93,40 @@ async def create_grant(
     return grant
 
 
-def make_request(organization, agent):
+async def create_policy(
+    db_session,
+    user,
+    organization,
+    name="Test Policy",
+    effect="deny",
+    is_active=True,
+    conditions=None,
+):
+    policy = Policy(
+        organization_id=organization.id,
+        created_by=user.id,
+        name=name,
+        effect=effect,
+        tool_pattern="Web Search",
+        resource_pattern="public/*",
+        priority=50,
+        conditions=conditions or [],
+        is_active=is_active,
+    )
+    db_session.add(policy)
+    await db_session.flush()
+
+    return policy
+
+
+def make_request(organization, agent, context=None):
     return Request(
         org_id=str(organization.id),
         agent_id=str(agent.id),
         tool="Web Search",
         action="search",
         resource="public/articles",
+        context=context or {},
     )
 
 
@@ -285,3 +313,228 @@ async def test_missing_tool_is_denied(db_session):
 
     assert decision.effect == Effect.DENY
     assert decision.reason == "tool_not_found"
+
+
+@pytest.mark.asyncio
+async def test_active_deny_policy_overrides_allow_grant(db_session):
+    user, organization = await create_identity(db_session)
+    agent = await create_agent(db_session, user, organization)
+    await create_grant(db_session, user, organization, agent)
+
+    policy = await create_policy(
+        db_session,
+        user,
+        organization,
+        effect="deny",
+    )
+
+    decision = await evaluate_agent_permission(
+        db_session,
+        make_request(organization, agent),
+    )
+
+    assert decision.effect == Effect.DENY
+    assert decision.reason == "policy_rule"
+    assert decision.rule_id == str(policy.id)
+
+
+@pytest.mark.asyncio
+async def test_active_approval_policy_overrides_allow_grant(db_session):
+    user, organization = await create_identity(db_session)
+    agent = await create_agent(db_session, user, organization)
+    await create_grant(db_session, user, organization, agent)
+
+    policy = await create_policy(
+        db_session,
+        user,
+        organization,
+        effect="require_approval",
+    )
+
+    decision = await evaluate_agent_permission(
+        db_session,
+        make_request(organization, agent),
+    )
+
+    assert decision.effect == Effect.REQUIRE_APPROVAL
+    assert decision.reason == "policy_rule"
+    assert decision.rule_id == str(policy.id)
+
+
+@pytest.mark.asyncio
+async def test_inactive_policy_is_ignored(db_session):
+    user, organization = await create_identity(db_session)
+    agent = await create_agent(db_session, user, organization)
+    await create_grant(db_session, user, organization, agent)
+
+    await create_policy(
+        db_session,
+        user,
+        organization,
+        effect="deny",
+        is_active=False,
+    )
+
+    decision = await evaluate_agent_permission(
+        db_session,
+        make_request(organization, agent),
+    )
+
+    assert decision.effect == Effect.ALLOW
+    assert decision.reason == "grant"
+
+
+@pytest.mark.asyncio
+async def test_another_organizations_policy_is_ignored(db_session):
+    user_a, organization_a = await create_identity(db_session)
+    user_b, organization_b = await create_identity(db_session)
+
+    agent_a = await create_agent(db_session, user_a, organization_a)
+    await create_grant(db_session, user_a, organization_a, agent_a)
+
+    await create_policy(
+        db_session,
+        user_b,
+        organization_b,
+        effect="deny",
+    )
+
+    decision = await evaluate_agent_permission(
+        db_session,
+        make_request(organization_a, agent_a),
+    )
+
+    assert decision.effect == Effect.ALLOW
+    assert decision.reason == "grant"
+
+
+@pytest.mark.asyncio
+async def test_matching_policy_condition_requires_approval(db_session):
+    user, organization = await create_identity(db_session)
+    agent = await create_agent(db_session, user, organization)
+    await create_grant(db_session, user, organization, agent)
+
+    policy = await create_policy(
+        db_session,
+        user,
+        organization,
+        effect="require_approval",
+        conditions=[
+            {
+                "field": "data_classification",
+                "operator": "eq",
+                "value": "sensitive",
+            }
+        ],
+    )
+
+    decision = await evaluate_agent_permission(
+        db_session,
+        make_request(
+            organization,
+            agent,
+            context={"data_classification": "sensitive"},
+        ),
+    )
+
+    assert decision.effect == Effect.REQUIRE_APPROVAL
+    assert decision.reason == "policy_rule"
+    assert decision.rule_id == str(policy.id)
+
+
+@pytest.mark.asyncio
+async def test_non_matching_policy_condition_does_not_apply(db_session):
+    user, organization = await create_identity(db_session)
+    agent = await create_agent(db_session, user, organization)
+    await create_grant(db_session, user, organization, agent)
+
+    await create_policy(
+        db_session,
+        user,
+        organization,
+        effect="deny",
+        conditions=[
+            {
+                "field": "data_classification",
+                "operator": "eq",
+                "value": "sensitive",
+            }
+        ],
+    )
+
+    decision = await evaluate_agent_permission(
+        db_session,
+        make_request(
+            organization,
+            agent,
+            context={"data_classification": "public"},
+        ),
+    )
+
+    assert decision.effect == Effect.ALLOW
+    assert decision.reason == "grant"
+
+
+@pytest.mark.asyncio
+async def test_invalid_persisted_policy_configuration_fails_closed(db_session):
+    user, organization = await create_identity(db_session)
+    agent = await create_agent(db_session, user, organization)
+    await create_grant(db_session, user, organization, agent)
+
+    await create_policy(
+        db_session,
+        user,
+        organization,
+        effect="deny",
+        conditions=[
+            {
+                "field": "amount",
+                "operator": "gt",
+                "value": "NaN",
+            }
+        ],
+    )
+
+    decision = await evaluate_agent_permission(
+        db_session,
+        make_request(
+            organization,
+            agent,
+            context={"amount": 100},
+        ),
+    )
+
+    assert decision.effect == Effect.DENY
+    assert decision.reason == "invalid_policy_configuration"
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+def test_policy_to_rule_rejects_non_finite_gt_values(invalid_value):
+    organization_id = uuid.uuid4()
+
+    policy = Policy(
+        id=uuid.uuid4(),
+        organization_id=organization_id,
+        name="Invalid Numeric Policy",
+        effect="deny",
+        tool_pattern="*",
+        resource_pattern="*",
+        priority=50,
+        conditions=[
+            {
+                "field": "amount",
+                "operator": "gt",
+                "value": invalid_value,
+            }
+        ],
+    )
+
+    with pytest.raises(ValueError, match="Invalid numeric policy condition"):
+        _policy_to_rule(policy, organization_id)
