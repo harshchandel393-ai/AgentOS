@@ -5,6 +5,7 @@ import pytest
 from app.services.execution_service.fingerprint import (
     fingerprint_arguments,
     fingerprint_execution_request,
+    validate_handler_output,
 )
 
 
@@ -110,3 +111,41 @@ def test_execution_fingerprint_ignores_nested_dictionary_key_order():
     assert fingerprint_execution_request(
         **request
     ) == fingerprint_execution_request(**reordered)
+
+
+def test_valid_handler_output_returns_safe_metadata():
+    metadata = validate_handler_output({"status": "ok", "count": 2})
+
+    assert metadata == {"result_type": "object", "result_field_count": 2}
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        ["not", "an", "object"],
+        "raw-string-output",
+        42,
+        None,
+    ],
+)
+def test_non_object_handler_output_is_rejected(result):
+    with pytest.raises(TypeError, match="JSON object"):
+        validate_handler_output(result)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"value": float("nan")},
+        {"value": float("inf")},
+        {"value": object()},
+    ],
+)
+def test_non_json_handler_output_is_rejected(result):
+    with pytest.raises(ValueError):
+        validate_handler_output(result)
+
+
+def test_oversized_handler_output_is_rejected():
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        validate_handler_output({"payload": "x" * 65_536})

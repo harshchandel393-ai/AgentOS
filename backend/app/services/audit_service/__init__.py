@@ -14,6 +14,8 @@ ALLOWED_EVENT_TYPES = frozenset(
         "tool_execution.requested",
         "tool_execution.blocked",
         "tool_execution.awaiting_approval",
+        "tool_execution.started",
+        "tool_execution.approval_continued",
         "tool_execution.succeeded",
         "tool_execution.failed",
         "approval.requested",

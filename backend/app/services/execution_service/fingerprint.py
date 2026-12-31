@@ -37,6 +37,27 @@ def fingerprint_arguments(arguments: dict[str, Any]) -> str:
     return _fingerprint_payload(arguments)
 
 
+def validate_handler_output(result: Any) -> dict[str, Any]:
+    """Validate a trusted handler result and derive safe result metadata.
+
+    The raw output is never returned or persisted. Only non-sensitive
+    metadata describing the shape of the result is produced. Output must be a
+    JSON-serializable object with finite numbers and a bounded size.
+    """
+
+    if not isinstance(result, dict):
+        raise TypeError("Handler output must be a JSON object.")
+
+    # Reuses the JSON safety checks: rejects non-finite numbers, unsupported
+    # object types and oversized payloads.
+    _fingerprint_payload(result)
+
+    return {
+        "result_type": "object",
+        "result_field_count": len(result),
+    }
+
+
 def fingerprint_execution_request(
     *,
     organization_id: UUID,

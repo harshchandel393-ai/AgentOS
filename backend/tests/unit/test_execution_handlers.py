@@ -156,3 +156,37 @@ def test_registered_handlers_are_sorted():
         "a.handler",
         "z.handler",
     )
+
+
+def test_synchronous_handler_is_rejected():
+    def sync_handler(arguments):
+        return {"status": "ok"}
+
+    with pytest.raises(TypeError, match="asynchronous"):
+        handlers.register_handler(
+            "test.sync",
+            sync_handler,
+            SearchArguments,
+        )
+
+
+def test_non_callable_handler_is_rejected():
+    with pytest.raises(TypeError, match="asynchronous callable"):
+        handlers.register_handler(
+            "test.notcallable",
+            "not-a-callable",
+            SearchArguments,
+        )
+
+
+class LooseArguments(BaseModel):
+    query: str
+
+
+def test_argument_model_without_extra_forbid_is_rejected():
+    with pytest.raises(ValueError, match="extra='forbid'"):
+        handlers.register_handler(
+            "test.loose",
+            sample_handler,
+            LooseArguments,
+        )

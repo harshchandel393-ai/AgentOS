@@ -1,3 +1,4 @@
+import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,13 @@ def register_handler(
     handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
     argument_model: type[BaseModel],
 ) -> None:
+    """Register a trusted, server-side asynchronous tool handler.
+
+    Only explicitly registered coroutine callables are accepted. Tool
+    configuration can never introduce executable code; it can only reference
+    a handler name that must already exist here.
+    """
+
     if not isinstance(name, str):
         raise TypeError("Handler name must be a string")
 
@@ -34,6 +42,18 @@ def register_handler(
 
     if not normalized_name:
         raise ValueError("Handler name must not be blank")
+
+    if not callable(handler):
+        raise TypeError("handler must be an asynchronous callable")
+
+    is_async = inspect.iscoroutinefunction(
+        handler
+    ) or inspect.iscoroutinefunction(type(handler).__call__)
+
+    if not is_async:
+        raise TypeError(
+            "handler must be an asynchronous coroutine function"
+        )
 
     if not isinstance(argument_model, type) or not issubclass(
         argument_model, BaseModel
