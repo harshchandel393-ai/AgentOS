@@ -1,0 +1,32 @@
+/node_modules
+/.next
+/out
+.env
+.env.*
+!.env.example
+/test-results
+/playwright-report
+/playwright/.cache
+*.tsbuildinfo
+.DS_Store
+# Dependencies
+/node_modules
+
+# Next.js build output
+/.next
+/out
+
+# Env
+.env
+.env.*
+!.env.example
+
+# Playwright
+/test-results
+/playwright-report
+/playwright/.cache
+
+# Misc
+*.tsbuildinfo
+next-env.d.ts
+.DS_Store

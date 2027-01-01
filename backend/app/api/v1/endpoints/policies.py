@@ -6,9 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.dependencies import (
-    get_current_organization_membership,
     get_current_user,
+    require_capability,
 )
+from app.core.rbac import Capability
 from app.models.organization_membership import OrganizationMembership
 from app.models.user import User
 from app.schemas.policies import (
@@ -29,16 +30,6 @@ router = APIRouter(
 )
 
 
-def require_policy_admin(
-    membership: OrganizationMembership,
-) -> None:
-    if membership.role not in {"owner", "admin"}:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only organization owners and admins can modify policies.",
-        )
-
-
 @router.post(
     "",
     response_model=PolicyResponse,
@@ -49,12 +40,10 @@ async def register_policy(
     policy_data: PolicyCreate,
     current_user: User = Depends(get_current_user),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_GRANTS_POLICIES)
     ),
     db: AsyncSession = Depends(get_db),
 ):
-    require_policy_admin(membership)
-
     try:
         return await create_policy(
             db=db,
@@ -77,7 +66,7 @@ async def get_organization_policies(
     organization_id: UUID,
     active_only: bool = False,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -96,7 +85,7 @@ async def get_policy_details(
     organization_id: UUID,
     policy_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -124,12 +113,10 @@ async def modify_policy(
     policy_id: UUID,
     policy_data: PolicyUpdate,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_GRANTS_POLICIES)
     ),
     db: AsyncSession = Depends(get_db),
 ):
-    require_policy_admin(membership)
-
     policy = await get_policy(
         db=db,
         organization_id=organization_id,

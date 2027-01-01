@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -15,7 +16,10 @@ from app.models.permission_grant import PermissionGrant
 from app.models.tool import Tool
 from app.models.tool_execution import ToolExecution
 from app.models.user import User
-from app.services.approval_service import review_approval_request
+from app.services.approval_service import (
+    review_approval_request,
+    revoke_approval_request,
+)
 from app.services.execution_service import gateway, handlers, resolver
 from app.services.execution_service.gateway import (
     ExecutionGatewayConflictError,
@@ -57,7 +61,7 @@ def register_handler(call_log, *, result=None, error=None):
     resolver.TOOL_HANDLER_MAP["search"] = "search.handler"
 
 
-async def create_user(db_session, organization, role="member"):
+async def create_user(db_session, organization, role="developer"):
     user = User(
         full_name="Gateway Tester",
         email=f"gateway-{uuid.uuid4().hex[:10]}@example.com",
@@ -152,7 +156,7 @@ async def grant_permission(
 
 async def setup_context(db_session, *, effect="allow"):
     organization = await create_organization(db_session)
-    requester = await create_user(db_session, organization, role="member")
+    requester = await create_user(db_session, organization, role="developer")
     agent = await create_agent(db_session, organization, requester)
     tool = await create_tool(db_session, organization, requester)
     await grant_permission(
@@ -254,7 +258,7 @@ async def test_deny_execution_blocks_without_invoking_handler(db_session):
     register_handler(call_log)
 
     organization = await create_organization(db_session)
-    requester = await create_user(db_session, organization, role="member")
+    requester = await create_user(db_session, organization, role="developer")
     agent = await create_agent(db_session, organization, requester)
     tool = await create_tool(db_session, organization, requester)
     # No grant is created: the permission evaluator must return DENY.
@@ -888,7 +892,7 @@ async def test_continuation_requires_active_membership(db_session):
         decision="approved",
     )
 
-    outsider = await create_user(db_session, organization, role="member")
+    outsider = await create_user(db_session, organization, role="developer")
     await db_session.execute(
         OrganizationMembership.__table__.update()
         .where(OrganizationMembership.user_id == outsider.id)
@@ -952,6 +956,129 @@ async def test_approved_execution_cannot_be_continued_twice(db_session):
 
 
 @pytest.mark.asyncio
+async def test_approved_execution_consumes_approval(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    (
+        organization,
+        requester,
+        reviewer,
+        _agent,
+        _tool,
+        execution,
+        approval,
+    ) = await setup_approved_execution(db_session)
+
+    await review_approval_request(
+        db_session,
+        organization_id=organization.id,
+        approval_id=approval.id,
+        reviewer_id=reviewer.id,
+        decision="approved",
+    )
+
+    result = await continue_approved_execution(
+        db_session,
+        organization_id=organization.id,
+        execution_id=execution.id,
+        actor_id=requester.id,
+        arguments={"query": "agentos"},
+    )
+
+    assert result.status == "succeeded"
+
+    refreshed = await db_session.scalar(
+        select(ApprovalRequest)
+        .where(ApprovalRequest.id == approval.id)
+        .execution_options(populate_existing=True)
+    )
+    assert refreshed is not None
+    assert refreshed.status == "consumed"
+    assert refreshed.consumed_at is not None
+
+
+@pytest.mark.asyncio
+async def test_revoked_approval_cannot_be_continued(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    (
+        organization,
+        requester,
+        reviewer,
+        _agent,
+        _tool,
+        execution,
+        approval,
+    ) = await setup_approved_execution(db_session)
+
+    await review_approval_request(
+        db_session,
+        organization_id=organization.id,
+        approval_id=approval.id,
+        reviewer_id=reviewer.id,
+        decision="approved",
+    )
+    await revoke_approval_request(
+        db_session,
+        organization_id=organization.id,
+        approval_id=approval.id,
+        actor_id=reviewer.id,
+    )
+
+    with pytest.raises(ExecutionGatewayConflictError):
+        await continue_approved_execution(
+            db_session,
+            organization_id=organization.id,
+            execution_id=execution.id,
+            actor_id=requester.id,
+            arguments={"query": "agentos"},
+        )
+
+    assert call_log == []
+
+
+@pytest.mark.asyncio
+async def test_continuation_rejects_mismatched_approval_hash(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    (
+        organization,
+        requester,
+        reviewer,
+        _agent,
+        _tool,
+        execution,
+        approval,
+    ) = await setup_approved_execution(db_session)
+
+    await review_approval_request(
+        db_session,
+        organization_id=organization.id,
+        approval_id=approval.id,
+        reviewer_id=reviewer.id,
+        decision="approved",
+    )
+
+    # Tampering with the stored argument fingerprint must stop execution.
+    approval.args_hash = "0" * 64
+    await db_session.flush()
+
+    with pytest.raises(ExecutionGatewayConflictError):
+        await continue_approved_execution(
+            db_session,
+            organization_id=organization.id,
+            execution_id=execution.id,
+            actor_id=requester.id,
+            arguments={"query": "agentos"},
+        )
+
+    assert call_log == []
+
+
+@pytest.mark.asyncio
 async def test_continuation_is_organization_scoped(db_session):
     register_handler([])
 
@@ -976,7 +1103,7 @@ async def test_continuation_is_organization_scoped(db_session):
     # An execution from a different organization must never be resumable.
     other_organization = await create_organization(db_session)
     other_member = await create_user(
-        db_session, other_organization, role="member"
+        db_session, other_organization, role="developer"
     )
 
     with pytest.raises(ExecutionGatewayNotFoundError):
@@ -1019,3 +1146,291 @@ async def test_get_execution_is_organization_scoped(db_session):
         )
         is not None
     )
+
+
+# ---------------------------------------------------------------------------
+# Handler timeout
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_handler_timeout_marks_execution_failed(db_session, monkeypatch):
+    monkeypatch.setattr(gateway, "HANDLER_TIMEOUT_SECONDS", 0.05)
+    call_log = []
+
+    async def slow_handler(arguments):
+        call_log.append(arguments)
+        await asyncio.sleep(5)
+        return {"status": "ok"}
+
+    handlers.register_handler("search.handler", slow_handler, SearchArguments)
+    resolver.TOOL_HANDLER_MAP["search"] = "search.handler"
+
+    organization, requester, agent, tool = await setup_context(db_session)
+
+    execution = await execute_tool_request(
+        db_session,
+        organization_id=organization.id,
+        requested_by=requester.id,
+        payload=make_payload(agent, tool),
+    )
+
+    # The handler is cancelled and the execution is finalized as failed.
+    assert execution.status == "failed"
+    assert execution.error_code == "handler_timeout"
+    assert execution.completed_at is not None
+    assert call_log == [{"query": "agentos", "limit": 5}]
+
+
+# ---------------------------------------------------------------------------
+# Stale execution recovery
+# ---------------------------------------------------------------------------
+
+
+async def create_running_execution(
+    db_session, organization, agent, tool, user, *, started_at
+):
+    execution = ToolExecution(
+        organization_id=organization.id,
+        agent_id=agent.id,
+        tool_id=tool.id,
+        requested_by=user.id,
+        action="search",
+        resource="public-web",
+        permission_decision="allow",
+        permission_reason="grant",
+        status="running",
+        input_hash="a" * 64,
+        started_at=started_at,
+    )
+    db_session.add(execution)
+    await db_session.flush()
+
+    return execution
+
+
+@pytest.mark.asyncio
+async def test_stale_running_execution_is_recovered(db_session):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    execution = await create_running_execution(
+        db_session,
+        organization,
+        agent,
+        tool,
+        requester,
+        started_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+
+    recovered = await gateway.recover_stale_executions(
+        db_session,
+        organization_id=organization.id,
+        actor_id=requester.id,
+        older_than_seconds=60,
+    )
+
+    assert [item.id for item in recovered] == [execution.id]
+    assert execution.status == "failed"
+    assert execution.error_code == "execution_timeout"
+    assert execution.completed_at is not None
+
+    events = (
+        await db_session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.target_id == str(execution.id)
+            )
+        )
+    ).all()
+    assert "tool_execution.failed" in {event.event_type for event in events}
+
+
+@pytest.mark.asyncio
+async def test_recent_running_execution_is_not_recovered(db_session):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    execution = await create_running_execution(
+        db_session,
+        organization,
+        agent,
+        tool,
+        requester,
+        started_at=datetime.now(UTC),
+    )
+
+    recovered = await gateway.recover_stale_executions(
+        db_session,
+        organization_id=organization.id,
+        actor_id=requester.id,
+        older_than_seconds=60,
+    )
+
+    assert recovered == []
+    assert execution.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_recovery_rejects_out_of_range_timeout(db_session):
+    register_handler([])
+
+    organization, requester, _agent, _tool = await setup_context(db_session)
+
+    with pytest.raises(ValueError):
+        await gateway.recover_stale_executions(
+            db_session,
+            organization_id=organization.id,
+            actor_id=requester.id,
+            older_than_seconds=5,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Blueprint §8.2: input_schema, risk and enabled enforcement in the gateway
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_input_schema_violation_is_rejected_before_handler(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    tool.input_schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    }
+    await db_session.flush()
+
+    with pytest.raises(ExecutionGatewayValidationError):
+        await execute_tool_request(
+            db_session,
+            organization_id=organization.id,
+            requested_by=requester.id,
+            payload=make_payload(
+                agent,
+                tool,
+                arguments={"unexpected": "value"},
+            ),
+        )
+
+    assert call_log == []
+
+
+@pytest.mark.asyncio
+async def test_valid_arguments_pass_input_schema(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    tool.input_schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    }
+    await db_session.flush()
+
+    execution = await execute_tool_request(
+        db_session,
+        organization_id=organization.id,
+        requested_by=requester.id,
+        payload=make_payload(agent, tool, arguments={"query": "agentos"}),
+    )
+
+    assert execution.status == "succeeded"
+    assert call_log == [{"query": "agentos", "limit": 5}]
+
+
+@pytest.mark.asyncio
+async def test_disabled_tool_is_blocked_before_adapter(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    tool.status = "disabled"
+    await db_session.flush()
+
+    from app.services.execution_service.resources import (
+        ExecutionResourceConflictError,
+    )
+
+    with pytest.raises(ExecutionResourceConflictError):
+        await execute_tool_request(
+            db_session,
+            organization_id=organization.id,
+            requested_by=requester.id,
+            payload=make_payload(agent, tool),
+        )
+
+    assert call_log == []
+
+
+@pytest.mark.asyncio
+async def test_high_risk_tool_requires_approval(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    tool.risk = "high"
+    await db_session.flush()
+
+    execution = await execute_tool_request(
+        db_session,
+        organization_id=organization.id,
+        requested_by=requester.id,
+        payload=make_payload(agent, tool),
+    )
+
+    assert execution.status == "awaiting_approval"
+    assert execution.permission_decision == "require_approval"
+    assert call_log == []
+
+
+@pytest.mark.asyncio
+async def test_low_risk_tool_still_allows_execution(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    tool.risk = "low"
+    await db_session.flush()
+
+    execution = await execute_tool_request(
+        db_session,
+        organization_id=organization.id,
+        requested_by=requester.id,
+        payload=make_payload(agent, tool),
+    )
+
+    assert execution.status == "succeeded"
+    assert execution.permission_decision == "allow"
+    assert len(call_log) == 1
+
+
+@pytest.mark.asyncio
+async def test_denied_risk_tool_is_never_relaxed(db_session):
+    call_log = []
+    register_handler(call_log)
+
+    # No grant is created: the evaluator returns DENY, and the high-risk
+    # escalation must never relax a DENY into an approval.
+    organization = await create_organization(db_session)
+    requester = await create_user(db_session, organization, role="developer")
+    agent = await create_agent(db_session, organization, requester)
+    tool = await create_tool(db_session, organization, requester)
+    tool.risk = "critical"
+    await db_session.flush()
+
+    execution = await execute_tool_request(
+        db_session,
+        organization_id=organization.id,
+        requested_by=requester.id,
+        payload=make_payload(agent, tool),
+    )
+
+    assert execution.status == "blocked"
+    assert execution.permission_decision == "deny"
+    assert call_log == []

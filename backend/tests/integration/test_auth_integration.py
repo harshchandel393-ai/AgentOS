@@ -80,7 +80,7 @@ async def test_duplicate_email_registration_returns_409(client):
 
     assert first_response.status_code == 201
     assert second_response.status_code == 409
-    assert second_response.json()["detail"] == (
+    assert second_response.json()["error"]["message"] == (
         "An account with this email already exists."
     )
 
@@ -151,7 +151,7 @@ async def test_login_with_wrong_password_returns_401(client):
     )
 
     assert login_response.status_code == 401
-    assert login_response.json()["detail"] == (
+    assert login_response.json()["error"]["message"] == (
         "Invalid email or password."
     )
     assert login_response.headers["www-authenticate"] == "Bearer"

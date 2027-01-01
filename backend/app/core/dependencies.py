@@ -6,7 +6,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db
+from app.core.database import get_db, set_organization_context
+from app.core.rbac import ADMIN_ROLES, Capability, has_capability
 from app.core.security import decode_access_token
 from app.models.user import User
 
@@ -69,4 +70,56 @@ async def get_current_organization_membership(
             detail="Organization not found or access denied.",
         )
 
+    # Bind the connection to this tenant so the row-level-security policies
+    # apply for the remainder of the request (no-op unless RLS_ENABLED).
+    await set_organization_context(db, organization_id)
+
     return membership
+
+
+async def get_current_organization_admin(
+    membership: OrganizationMembership = Depends(
+        get_current_organization_membership
+    ),
+) -> OrganizationMembership:
+    """Require an active organization owner or admin membership.
+
+    Used by administrative endpoints (audit log access, security events,
+    stale-execution recovery). Non-privileged members receive 403 without
+    leaking whether the target resource exists.
+    """
+
+    if membership.role not in ADMIN_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This action requires organization owner or admin access.",
+        )
+
+    return membership
+
+
+def require_capability(capability: Capability):
+    """Build a dependency that requires the given role-matrix capability.
+
+    The returned dependency resolves the caller's organization membership and
+    rejects the request with 403 when the caller's role does not grant
+    ``capability`` (Blueprint §6.2). It also performs the tenant context
+    binding, because it depends on ``get_current_organization_membership``.
+    """
+
+    async def dependency(
+        membership: OrganizationMembership = Depends(
+            get_current_organization_membership
+        ),
+    ) -> OrganizationMembership:
+        if not has_capability(membership.role, capability):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Your organization role does not permit this action."
+                ),
+            )
+
+        return membership
+
+    return dependency

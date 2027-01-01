@@ -1,0 +1,131 @@
+# AgentOS — local production-like stack.
+#
+#   docker compose up --build          # db + api + web
+#   docker compose run --rm migrate    # apply migrations EXPLICITLY (see below)
+#
+# Services actually used by this architecture:
+#   db   PostgreSQL 16 (persistent named volume; not published to the host)
+#   api  FastAPI backend (non-root, health-checked)
+#   web  Next.js frontend (non-root, health-checked)
+#   migrate  one-shot Alembic upgrade, opt-in via the `tools` profile
+#
+# Deliberately NOT included: Redis and a stand-alone worker container.
+#   * Rate limiting is in-process and the stale-execution scheduler coordinates
+#     through PostgreSQL advisory locks — nothing in the codebase talks to
+#     Redis. Adding a Redis service the app never connects to would be a fake
+#     service, so it is omitted (see compliance matrix, "Advanced (post-v1.0)").
+#   * Tool handlers run through `app/workers` as a *subprocess of the API*
+#     (`python -m app.workers.bootstrap`) from this same image; there is no
+#     long-running queue consumer to host in its own container.
+#
+# Migrations never run on `docker compose up`; use the `migrate` service so they
+# are applied deliberately and can never fire unexpectedly against an existing
+# production database.
+#
+# Every credential comes from `.env` (copy `.env.example`). No secret is
+# hardcoded here.
+
+name: agentos
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agentos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-agentos}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Not published to the host: reachable only on the internal network as
+    # `db:5432`. Expose a port via a local override if you need psql access.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentos} -d ${POSTGRES_DB:-agentos}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks: [agentos]
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: agentos-backend:local
+    init: true
+    environment:
+      # Required
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agentos}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@db:5432/${POSTGRES_DB:-agentos}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set in .env}
+      # Application
+      APP_NAME: ${APP_NAME:-AgentOS}
+      APP_VERSION: ${APP_VERSION:-0.1.0}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      # Tenant isolation (row-level security). Requires the non-owner app role;
+      # see the backend README. Leave false for the default owner-role setup.
+      RLS_ENABLED: ${RLS_ENABLED:-false}
+      # AI provider (server-side secret; empty disables live model calls)
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      AI_MODEL: ${AI_MODEL:-gemini-2.0-flash}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # Built-in tools
+      WEB_SEARCH_ENABLED: ${WEB_SEARCH_ENABLED:-false}
+      WEB_SEARCH_ENDPOINT: ${WEB_SEARCH_ENDPOINT:-}
+      WEB_SEARCH_API_KEY: ${WEB_SEARCH_API_KEY:-}
+      # Background recovery
+      STALE_RECOVERY_ENABLED: ${STALE_RECOVERY_ENABLED:-true}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # API entry point (Swagger UI at /docs, health at /api/v1/health).
+      - "${API_PORT:-8000}:8000"
+    networks: [agentos]
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: agentos-frontend:local
+    init: true
+    environment:
+      # Server-only variable: the browser talks to this frontend, which proxies
+      # to the API. Never a NEXT_PUBLIC_* value, so no secret is exposed.
+      BACKEND_API_URL: ${BACKEND_API_URL:-http://api:8000}
+      NODE_ENV: production
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    networks: [agentos]
+    restart: unless-stopped
+
+  # Explicit, opt-in schema migration. Never started by `docker compose up`.
+  #   docker compose run --rm migrate
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: agentos-backend:local
+    profiles: ["tools"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agentos}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@db:5432/${POSTGRES_DB:-agentos}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set in .env}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    networks: [agentos]
+    restart: "no"
+
+volumes:
+  pgdata:
+
+networks:
+  agentos:
+    driver: bridge

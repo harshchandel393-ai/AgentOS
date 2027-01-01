@@ -1,6 +1,7 @@
 ﻿import os
 from collections.abc import AsyncGenerator
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.engine import make_url
@@ -11,7 +12,19 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.database import get_db
+from app.core.rate_limit import reset_rate_limit_state
 from app.main import app
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    """Keep the in-memory rate limiter isolated per test."""
+
+    reset_rate_limit_state()
+    try:
+        yield
+    finally:
+        reset_rate_limit_state()
 
 
 @pytest_asyncio.fixture

@@ -86,3 +86,10 @@ class ToolExecutionResponse(BaseModel):
     created_at: datetime
     started_at: datetime | None
     completed_at: datetime | None
+
+
+class StaleExecutionRecoveryResponse(BaseModel):
+    """Result of a stale-execution recovery sweep."""
+
+    recovered_count: int
+    executions: list[ToolExecutionResponse]

@@ -54,7 +54,7 @@ async def create_member_identity(db_session, organization):
     membership = OrganizationMembership(
         organization_id=organization.id,
         user_id=user.id,
-        role="member",
+        role="developer",
         is_active=True,
     )
 

@@ -41,6 +41,19 @@ def test_get_registered_handler():
 
     assert registration.handler is sample_handler
     assert registration.argument_model is SearchArguments
+    assert registration.name == "test.search"
+
+
+def test_registration_name_is_trimmed():
+    handlers.register_handler(
+        "  test.search  ",
+        sample_handler,
+        SearchArguments,
+    )
+
+    registration = handlers.get_handler("test.search")
+
+    assert registration.name == "test.search"
 
 
 def test_unknown_handler_raises_error():

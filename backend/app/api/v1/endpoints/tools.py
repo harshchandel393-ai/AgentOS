@@ -6,12 +6,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.dependencies import (
-    get_current_organization_membership,
     get_current_user,
+    require_capability,
 )
+from app.core.rbac import Capability
 from app.models.organization_membership import OrganizationMembership
 from app.models.user import User
 from app.schemas.tools import ToolCreate, ToolResponse, ToolUpdate
+from app.services.tool_registry import ToolRegistryValidationError
 from app.services.tool_service import (
     create_tool,
     get_tool,
@@ -35,7 +37,7 @@ async def register_tool(
     tool_data: ToolCreate,
     current_user: User = Depends(get_current_user),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_REGISTRY)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -46,6 +48,12 @@ async def register_tool(
             user_id=current_user.id,
             tool_data=tool_data,
         )
+    except ToolRegistryValidationError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from None
     except IntegrityError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -60,7 +68,7 @@ async def register_tool(
 async def get_organization_tools(
     organization_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -78,7 +86,7 @@ async def get_tool_details(
     organization_id: UUID,
     tool_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -106,7 +114,7 @@ async def modify_tool(
     tool_id: UUID,
     tool_data: ToolUpdate,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_REGISTRY)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -128,6 +136,12 @@ async def modify_tool(
             tool=tool,
             tool_data=tool_data,
         )
+    except ToolRegistryValidationError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from None
     except IntegrityError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

@@ -12,6 +12,7 @@ from app.services.permission_engine import (
 from app.services.permission_service.evaluator import (
     evaluate_agent_permission,
 )
+from app.services.tool_registry import APPROVAL_RISK_LEVELS
 
 
 async def evaluate_execution_permission(
@@ -50,4 +51,19 @@ async def evaluate_execution_permission(
         resource=resource,
     )
 
-    return await evaluate_agent_permission(db, request)
+    decision = await evaluate_agent_permission(db, request)
+
+    # Blueprint §8.2: a tool's risk classification is respected by the
+    # authorization/approval gateway. A high- or critical-risk tool escalates
+    # an otherwise-allowed execution into one that needs human approval. The
+    # escalation only ever tightens the decision -- a DENY is never relaxed.
+    if (
+        decision.effect == Effect.ALLOW
+        and getattr(tool, "risk", None) in APPROVAL_RISK_LEVELS
+    ):
+        return Decision(
+            Effect.REQUIRE_APPROVAL,
+            "tool_risk_requires_approval",
+        )
+
+    return decision

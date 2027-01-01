@@ -4,11 +4,13 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
     String,
+    UniqueConstraint,
     Uuid,
     func,
 )
@@ -24,6 +26,11 @@ class AuditEvent(Base):
         CheckConstraint(
             "outcome IN ('success', 'failure', 'denied', 'pending')",
             name="ck_audit_event_valid_outcome",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "chain_sequence",
+            name="uq_audit_event_org_sequence",
         ),
         Index(
             "ix_audit_event_org_created",
@@ -84,6 +91,26 @@ class AuditEvent(Base):
         JSON,
         nullable=False,
         default=dict,
+    )
+
+    # Tamper-evident hash chain (Blueprint §8.4). Events form one chain per
+    # organization, ordered by ``chain_sequence``. ``hash`` is
+    # ``SHA256(prev_hash || canonical_json(entry))`` and ``prev_hash`` is the
+    # preceding event's ``hash`` (``None`` for the first event in a chain).
+    # Legacy rows written before the chain existed may have null values.
+    chain_sequence: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+    )
+
+    prev_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
+    hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
     )
 
     created_at: Mapped[datetime] = mapped_column(

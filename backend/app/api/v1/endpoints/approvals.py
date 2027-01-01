@@ -5,7 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_organization_membership
+from app.core.dependencies import require_capability
+from app.core.rate_limit import APPROVAL_SCOPE, user_rate_limit
+from app.core.rbac import Capability
 from app.models.organization_membership import OrganizationMembership
 from app.schemas.approvals import ApprovalResponse, ApprovalReview
 from app.services.approval_service import (
@@ -15,22 +17,13 @@ from app.services.approval_service import (
     get_approval_request,
     list_approval_requests,
     review_approval_request,
+    revoke_approval_request,
 )
 
 router = APIRouter(
     prefix="/organizations/{organization_id}/approvals",
     tags=["Approval Management"],
 )
-
-
-def require_approval_admin(
-    membership: OrganizationMembership,
-) -> None:
-    if membership.role not in {"owner", "admin"}:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only organization owners and admins can review approvals.",
-        )
 
 
 @router.get(
@@ -40,10 +33,10 @@ def require_approval_admin(
 async def get_organization_approvals(
     organization_id: UUID,
     approval_status: Literal[
-        "pending", "approved", "rejected", "expired"
+        "pending", "approved", "rejected", "expired", "revoked", "consumed"
     ] | None = Query(default=None, alias="status"),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -62,7 +55,7 @@ async def get_approval_details(
     organization_id: UUID,
     approval_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -91,8 +84,6 @@ async def review_approval(
     membership: OrganizationMembership,
     db: AsyncSession,
 ):
-    require_approval_admin(membership)
-
     try:
         approval = await review_approval_request(
             db=db,
@@ -101,6 +92,7 @@ async def review_approval(
             reviewer_id=current_user_id,
             decision=decision,
             comment=review_data.comment,
+            args_hash=review_data.args_hash,
         )
         await db.commit()
         return approval
@@ -135,8 +127,9 @@ async def approve_approval_request(
     organization_id: UUID,
     approval_id: UUID,
     review_data: ApprovalReview,
+    _rate_limit: None = Depends(user_rate_limit(APPROVAL_SCOPE)),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.DECIDE_APPROVALS)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -159,8 +152,9 @@ async def reject_approval_request(
     organization_id: UUID,
     approval_id: UUID,
     review_data: ApprovalReview,
+    _rate_limit: None = Depends(user_rate_limit(APPROVAL_SCOPE)),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.DECIDE_APPROVALS)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -173,3 +167,50 @@ async def reject_approval_request(
         membership=membership,
         db=db,
     )
+
+
+@router.post(
+    "/{approval_id}/revoke",
+    response_model=ApprovalResponse,
+)
+async def revoke_approval(
+    organization_id: UUID,
+    approval_id: UUID,
+    review_data: ApprovalReview,
+    _rate_limit: None = Depends(user_rate_limit(APPROVAL_SCOPE)),
+    membership: OrganizationMembership = Depends(
+        require_capability(Capability.DECIDE_APPROVALS)
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        approval = await revoke_approval_request(
+            db=db,
+            organization_id=organization_id,
+            approval_id=approval_id,
+            actor_id=membership.user_id,
+            comment=review_data.comment,
+        )
+        await db.commit()
+        return approval
+    except ApprovalNotFoundError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Approval request not found.",
+        ) from None
+    except ApprovalForbiddenError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from None
+    except ApprovalConflictError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from None
+    except Exception:
+        await db.rollback()
+        raise

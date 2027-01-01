@@ -6,9 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.dependencies import (
-    get_current_organization_membership,
     get_current_user,
+    require_capability,
 )
+from app.core.rbac import ADMIN_ROLES, Capability
 from app.models.organization_membership import OrganizationMembership
 from app.models.user import User
 from app.schemas.agents import AgentCreate, AgentResponse, AgentUpdate
@@ -35,7 +36,7 @@ async def register_agent(
     agent_data: AgentCreate,
     current_user: User = Depends(get_current_user),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_REGISTRY)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -60,7 +61,7 @@ async def register_agent(
 async def get_organization_agents(
     organization_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -78,7 +79,7 @@ async def get_agent_details(
     organization_id: UUID,
     agent_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -106,10 +107,19 @@ async def modify_agent(
     agent_id: UUID,
     agent_data: AgentUpdate,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_REGISTRY)
     ),
     db: AsyncSession = Depends(get_db),
 ):
+    # Suspending or reactivating an agent is an administrative action
+    # (Blueprint §9: "admin+ for status"); editing other fields only needs the
+    # registry capability.
+    if agent_data.status is not None and membership.role not in ADMIN_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Changing an agent's status requires owner or admin access.",
+        )
+
     agent = await get_agent(
         db=db,
         organization_id=organization_id,

@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
@@ -13,7 +14,7 @@ from app.models.user import User
 from app.services.approval_service import create_approval_request
 
 
-async def create_identity(db_session, organization, role="member"):
+async def create_identity(db_session, organization, role="developer"):
     user = User(
         full_name="Approval API Tester",
         email=f"approval-api-{uuid.uuid4().hex[:10]}@example.com",
@@ -34,7 +35,7 @@ async def create_identity(db_session, organization, role="member"):
     return user
 
 
-async def create_test_approval(db_session, requester_role="member"):
+async def create_test_approval(db_session, requester_role="developer"):
     organization = Organization(
         name="Approval API Organization",
         slug=f"approval-api-{uuid.uuid4().hex[:10]}",
@@ -170,8 +171,8 @@ async def test_member_cannot_approve_request(client, db_session):
     )
 
     assert response.status_code == 403
-    assert response.json()["detail"] == (
-        "Only organization owners and admins can review approvals."
+    assert response.json()["error"]["message"] == (
+        "Your organization role does not permit this action."
     )
 
 
@@ -246,7 +247,7 @@ async def test_requester_cannot_approve_own_request(client, db_session):
     )
 
     assert response.status_code == 403
-    assert response.json()["detail"] == (
+    assert response.json()["error"]["message"] == (
         "You cannot review your own approval request."
     )
 
@@ -291,3 +292,78 @@ async def test_approval_endpoints_require_authentication(client, db_session):
     )
 
     assert detail_response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_admin_can_revoke_pending_request(client, db_session):
+    organization, _, reviewer, approval = await create_test_approval(
+        db_session
+    )
+
+    response = await client.post(
+        f"/api/v1/organizations/{organization.id}/approvals/{approval.id}/revoke",
+        json={"comment": "Revoked before use"},
+        headers=auth_headers(reviewer.id),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "revoked"
+    assert response.json()["review_comment"] == "Revoked before use"
+
+    await db_session.refresh(approval)
+    assert approval.status == "revoked"
+
+    execution = await db_session.scalar(
+        select(ToolExecution).where(
+            ToolExecution.id == approval.execution_id
+        )
+    )
+    assert execution is not None
+    assert execution.status == "blocked"
+    assert execution.error_code == "approval_revoked"
+
+
+@pytest.mark.asyncio
+async def test_member_cannot_revoke_request(client, db_session):
+    organization, requester, _, approval = await create_test_approval(
+        db_session
+    )
+
+    response = await client.post(
+        f"/api/v1/organizations/{organization.id}/approvals/{approval.id}/revoke",
+        json={},
+        headers=auth_headers(requester.id),
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_revoking_consumed_request_returns_409(client, db_session):
+    organization, _, reviewer, approval = await create_test_approval(
+        db_session
+    )
+    approval.status = "consumed"
+    approval.consumed_at = datetime.now(UTC)
+    await db_session.flush()
+
+    response = await client.post(
+        f"/api/v1/organizations/{organization.id}/approvals/{approval.id}/revoke",
+        json={},
+        headers=auth_headers(reviewer.id),
+    )
+
+    assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_revoke_unknown_approval_returns_404(client, db_session):
+    organization, _, reviewer, _ = await create_test_approval(db_session)
+
+    response = await client.post(
+        f"/api/v1/organizations/{organization.id}/approvals/{uuid.uuid4()}/revoke",
+        json={},
+        headers=auth_headers(reviewer.id),
+    )
+
+    assert response.status_code == 404

@@ -1,14 +1,35 @@
+from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Response,
+    status,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_organization_membership
+from app.core.dependencies import (
+    get_current_organization_admin,
+    require_capability,
+)
+from app.core.pagination import (
+    MAX_CURSOR_LENGTH,
+    InvalidCursorError,
+    decode_cursor,
+    trim_page,
+)
+from app.core.rate_limit import EXECUTION_SCOPE, user_rate_limit
+from app.core.rbac import Capability
 from app.models.organization_membership import OrganizationMembership
 from app.models.tool_execution import ToolExecution
 from app.schemas.executions import (
     ExecutionContinuationRequest,
+    ExecutionStatus,
+    StaleExecutionRecoveryResponse,
     ToolExecutionRequest,
     ToolExecutionResponse,
 )
@@ -21,6 +42,8 @@ from app.services.execution_service.gateway import (
     continue_approved_execution,
     execute_tool_request,
     get_execution,
+    list_executions,
+    recover_stale_executions,
 )
 from app.services.execution_service.resources import (
     ExecutionResourceConflictError,
@@ -104,8 +127,9 @@ async def create_execution(
     organization_id: UUID,
     execution_data: ToolExecutionRequest,
     response: Response,
+    _rate_limit: None = Depends(user_rate_limit(EXECUTION_SCOPE)),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.RUN_AGENTS)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -134,6 +158,115 @@ async def create_execution(
 
 
 @router.get(
+    "",
+    response_model=list[ToolExecutionResponse],
+)
+async def list_organization_executions(
+    organization_id: UUID,
+    response: Response,
+    execution_status: ExecutionStatus | None = Query(
+        default=None,
+        alias="status",
+    ),
+    agent_id: UUID | None = Query(default=None),
+    tool_id: UUID | None = Query(default=None),
+    created_after: datetime | None = Query(default=None),
+    created_before: datetime | None = Query(default=None),
+    cursor: str | None = Query(default=None, max_length=MAX_CURSOR_LENGTH),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100_000),
+    membership: OrganizationMembership = Depends(
+        require_capability(Capability.VIEW)
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    """List organization executions with filters and stable ordering.
+
+    Results are ordered by ``created_at`` then ``id`` (both descending), a
+    total order that keeps pagination deterministic even when many rows share
+    a timestamp. Pages can be requested with the legacy ``offset`` or with the
+    opaque ``cursor`` echoed back in the ``X-Next-Cursor`` response header.
+    ``offset`` is ignored when ``cursor`` is supplied.
+
+    The response body remains a plain list for backward compatibility; when
+    more rows exist the ``X-Next-Cursor`` header carries the cursor for the
+    next page.
+    """
+
+    decoded_cursor = None
+
+    if cursor is not None:
+        try:
+            decoded_cursor = decode_cursor(cursor)
+        except InvalidCursorError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The pagination cursor is invalid.",
+            ) from exc
+
+    executions = await list_executions(
+        db,
+        organization_id=organization_id,
+        status=execution_status,
+        agent_id=agent_id,
+        tool_id=tool_id,
+        created_after=created_after,
+        created_before=created_before,
+        cursor=decoded_cursor,
+        limit=limit + 1,
+        offset=offset,
+    )
+
+    page, next_cursor = trim_page(executions, limit=limit)
+
+    if next_cursor is not None:
+        response.headers["X-Next-Cursor"] = next_cursor
+
+    return page
+
+
+@router.post(
+    "/recover-stale",
+    response_model=StaleExecutionRecoveryResponse,
+)
+async def recover_stale_organization_executions(
+    organization_id: UUID,
+    older_than_seconds: int = Query(default=900, ge=60, le=86_400),
+    limit: int = Query(default=100, ge=1, le=500),
+    membership: OrganizationMembership = Depends(
+        get_current_organization_admin
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fail executions stuck in ``running`` past the stale timeout.
+
+    Restricted to organization owners and admins. Safe to invoke repeatedly:
+    only executions still ``running`` and older than the timeout are
+    transitioned.
+    """
+
+    try:
+        recovered = await recover_stale_executions(
+            db,
+            organization_id=organization_id,
+            actor_id=membership.user_id,
+            older_than_seconds=older_than_seconds,
+            limit=limit,
+        )
+    except (ValueError, TypeError) as exc:
+        await db.rollback()
+        raise _http_exception(exc) from None
+
+    return StaleExecutionRecoveryResponse(
+        recovered_count=len(recovered),
+        executions=[
+            ToolExecutionResponse.model_validate(execution)
+            for execution in recovered
+        ],
+    )
+
+
+@router.get(
     "/{execution_id}",
     response_model=ToolExecutionResponse,
 )
@@ -141,7 +274,7 @@ async def get_execution_status(
     organization_id: UUID,
     execution_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -169,8 +302,9 @@ async def continue_execution(
     execution_id: UUID,
     continuation_data: ExecutionContinuationRequest,
     response: Response,
+    _rate_limit: None = Depends(user_rate_limit(EXECUTION_SCOPE)),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.RUN_AGENTS)
     ),
     db: AsyncSession = Depends(get_db),
 ):

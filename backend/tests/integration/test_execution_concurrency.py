@@ -3,7 +3,7 @@ import uuid
 
 import pytest
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.security import hash_password
@@ -47,7 +47,7 @@ async def _create_committed_fixtures(session: AsyncSession):
         OrganizationMembership(
             organization_id=organization.id,
             user_id=user.id,
-            role="member",
+            role="developer",
             is_active=True,
         )
     )
@@ -89,6 +89,11 @@ async def _create_committed_fixtures(session: AsyncSession):
 
 
 async def _cleanup(session: AsyncSession, ids: dict):
+    # The audit log is append-only (a DB trigger rejects UPDATE/DELETE). This
+    # test commits real rows, so it must opt out explicitly to tear them down.
+    await session.execute(
+        text("SET LOCAL agentos.audit_allow_mutation = 'on'")
+    )
     await session.execute(
         delete(ToolExecution).where(
             ToolExecution.organization_id == ids["organization_id"]

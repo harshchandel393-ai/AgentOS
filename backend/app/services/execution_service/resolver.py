@@ -4,8 +4,12 @@ from app.services.execution_service.handlers import (
     HandlerRegistration,
     get_handler,
 )
+from app.tools import TOOL_HANDLER_MAP as _BUILTIN_TOOL_HANDLER_MAP
 
-TOOL_HANDLER_MAP: dict[str, str] = {}
+# Tool type -> trusted handler name. Populated from the built-in tool package
+# so importing the resolver also registers the built-in handlers. Tests
+# monkeypatch this attribute to isolate the registry.
+TOOL_HANDLER_MAP: dict[str, str] = dict(_BUILTIN_TOOL_HANDLER_MAP)
 
 
 class ToolHandlerNotFoundError(Exception):

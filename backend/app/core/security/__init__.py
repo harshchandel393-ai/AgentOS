@@ -46,3 +46,19 @@ def decode_access_token(token: str) -> dict:
         settings.JWT_SECRET_KEY,
         algorithms=[settings.JWT_ALGORITHM],
     )
+
+
+def access_token_subject(token: str) -> str | None:
+    """Return the ``sub`` claim of a valid access token, else ``None``.
+
+    Used to derive the owning user id when issuing a refresh token for a
+    freshly minted access token, without trusting anything the client sent.
+    """
+
+    try:
+        payload = decode_access_token(token)
+    except jwt.InvalidTokenError:
+        return None
+
+    subject = payload.get("sub")
+    return subject if isinstance(subject, str) and subject else None

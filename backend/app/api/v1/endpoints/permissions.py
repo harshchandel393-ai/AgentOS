@@ -6,9 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.dependencies import (
-    get_current_organization_membership,
     get_current_user,
+    require_capability,
 )
+from app.core.rbac import Capability
 from app.models.organization_membership import OrganizationMembership
 from app.models.user import User
 from app.schemas.permissions import (
@@ -28,16 +29,6 @@ router = APIRouter(
 )
 
 
-def require_permission_admin(
-    membership: OrganizationMembership,
-) -> None:
-    if membership.role not in {"owner", "admin"}:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only organization owners and admins can modify permissions.",
-        )
-
-
 @router.post(
     "",
     response_model=PermissionGrantResponse,
@@ -48,12 +39,10 @@ async def create_grant(
     grant_data: PermissionGrantCreate,
     current_user: User = Depends(get_current_user),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_GRANTS_POLICIES)
     ),
     db: AsyncSession = Depends(get_db),
 ):
-    require_permission_admin(membership)
-
     try:
         return await create_permission_grant(
             db=db,
@@ -84,7 +73,7 @@ async def get_permission_grants(
     organization_id: UUID,
     agent_id: UUID | None = Query(default=None),
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.VIEW)
     ),
     db: AsyncSession = Depends(get_db),
 ):
@@ -103,12 +92,10 @@ async def revoke_grant(
     organization_id: UUID,
     grant_id: UUID,
     membership: OrganizationMembership = Depends(
-        get_current_organization_membership
+        require_capability(Capability.EDIT_GRANTS_POLICIES)
     ),
     db: AsyncSession = Depends(get_db),
 ):
-    require_permission_admin(membership)
-
     grant = await get_permission_grant(
         db=db,
         organization_id=organization_id,

@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import BaseModel, ConfigDict
@@ -11,6 +12,7 @@ from app.models.organization import Organization
 from app.models.organization_membership import OrganizationMembership
 from app.models.permission_grant import PermissionGrant
 from app.models.tool import Tool
+from app.models.tool_execution import ToolExecution
 from app.models.user import User
 from app.services.approval_service import review_approval_request
 from app.services.execution_service import handlers, resolver
@@ -38,7 +40,7 @@ def register_handler(call_log):
     resolver.TOOL_HANDLER_MAP["search"] = "search.handler"
 
 
-async def create_identity(db_session, organization, role="member"):
+async def create_identity(db_session, organization, role="developer"):
     user = User(
         full_name="Execution API Tester",
         email=f"execution-api-{uuid.uuid4().hex[:10]}@example.com",
@@ -67,7 +69,7 @@ async def setup_context(db_session, *, effect="allow"):
     db_session.add(organization)
     await db_session.flush()
 
-    requester = await create_identity(db_session, organization, role="member")
+    requester = await create_identity(db_session, organization, role="developer")
     agent = Agent(
         organization_id=organization.id,
         name=f"API Agent {uuid.uuid4().hex[:8]}",
@@ -156,7 +158,7 @@ async def test_denied_execution_returns_403(client, db_session):
     )
     db_session.add(organization)
     await db_session.flush()
-    requester = await create_identity(db_session, organization, role="member")
+    requester = await create_identity(db_session, organization, role="developer")
     agent = Agent(
         organization_id=organization.id,
         name=f"Denied Agent {uuid.uuid4().hex[:8]}",
@@ -312,7 +314,7 @@ async def test_non_member_cannot_execute(client, db_session):
     outsider = await create_identity(
         db_session,
         outsider_organization,
-        role="member",
+        role="developer",
     )
 
     response = await client.post(
@@ -592,3 +594,288 @@ async def test_failed_execution_does_not_leak_internals(client, db_session):
     assert "super-secret-internal-detail" not in response.text
     assert "arguments" not in body
     assert "result" not in body
+
+
+# ---------------------------------------------------------------------------
+# Execution management: listing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_list_executions_returns_organization_executions(
+    client, db_session
+):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    headers = auth_headers(requester.id)
+
+    for _ in range(2):
+        created = await client.post(
+            executions_url(organization.id),
+            json=execution_payload(agent, tool),
+            headers=headers,
+        )
+        assert created.status_code == 200
+
+    response = await client.get(
+        executions_url(organization.id),
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body) == 2
+    for item in body:
+        assert item["organization_id"] == str(organization.id)
+        assert item["status"] == "succeeded"
+        # Sensitive fields must never be serialized.
+        assert "arguments" not in item
+        assert "result" not in item
+
+
+@pytest.mark.asyncio
+async def test_list_executions_filters_by_status(client, db_session):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    headers = auth_headers(requester.id)
+
+    created = await client.post(
+        executions_url(organization.id),
+        json=execution_payload(agent, tool),
+        headers=headers,
+    )
+    execution_id = created.json()["id"]
+
+    succeeded = await client.get(
+        executions_url(organization.id),
+        params={"status": "succeeded"},
+        headers=headers,
+    )
+    assert succeeded.status_code == 200
+    assert [item["id"] for item in succeeded.json()] == [execution_id]
+
+    blocked = await client.get(
+        executions_url(organization.id),
+        params={"status": "blocked"},
+        headers=headers,
+    )
+    assert blocked.status_code == 200
+    assert blocked.json() == []
+
+
+@pytest.mark.asyncio
+async def test_list_executions_filters_by_agent_and_tool(client, db_session):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    headers = auth_headers(requester.id)
+
+    await client.post(
+        executions_url(organization.id),
+        json=execution_payload(agent, tool),
+        headers=headers,
+    )
+
+    by_agent = await client.get(
+        executions_url(organization.id),
+        params={"agent_id": str(agent.id)},
+        headers=headers,
+    )
+    assert len(by_agent.json()) == 1
+
+    by_other_agent = await client.get(
+        executions_url(organization.id),
+        params={"agent_id": str(uuid.uuid4())},
+        headers=headers,
+    )
+    assert by_other_agent.json() == []
+
+    by_tool = await client.get(
+        executions_url(organization.id),
+        params={"tool_id": str(tool.id)},
+        headers=headers,
+    )
+    assert len(by_tool.json()) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_executions_pagination_is_stable(client, db_session):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    headers = auth_headers(requester.id)
+
+    created_ids = []
+    for _ in range(3):
+        created = await client.post(
+            executions_url(organization.id),
+            json=execution_payload(agent, tool),
+            headers=headers,
+        )
+        created_ids.append(created.json()["id"])
+
+    first_page = await client.get(
+        executions_url(organization.id),
+        params={"limit": 2, "offset": 0},
+        headers=headers,
+    )
+    second_page = await client.get(
+        executions_url(organization.id),
+        params={"limit": 2, "offset": 2},
+        headers=headers,
+    )
+
+    first_ids = [item["id"] for item in first_page.json()]
+    second_ids = [item["id"] for item in second_page.json()]
+
+    assert len(first_ids) == 2
+    assert len(second_ids) == 1
+    assert set(first_ids + second_ids) == set(created_ids)
+    # Deterministic descending order by created_at then id.
+    assert first_ids + second_ids == sorted(created_ids, reverse=True)
+
+
+@pytest.mark.asyncio
+async def test_list_executions_is_organization_scoped(client, db_session):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    await client.post(
+        executions_url(organization.id),
+        json=execution_payload(agent, tool),
+        headers=auth_headers(requester.id),
+    )
+
+    other_organization = Organization(
+        name="Other Listing Org",
+        slug=f"other-listing-{uuid.uuid4().hex[:10]}",
+    )
+    db_session.add(other_organization)
+    await db_session.flush()
+    outsider = await create_identity(db_session, other_organization)
+
+    response = await client.get(
+        executions_url(other_organization.id),
+        headers=auth_headers(outsider.id),
+    )
+
+    # A member of another organization must never see these executions.
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.asyncio
+async def test_list_executions_requires_authentication(client, db_session):
+    register_handler([])
+
+    organization, _requester, _agent, _tool = await setup_context(db_session)
+
+    response = await client.get(executions_url(organization.id))
+
+    assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Execution management: stale execution recovery
+# ---------------------------------------------------------------------------
+
+
+async def create_running_execution(
+    db_session,
+    organization,
+    agent,
+    tool,
+    user,
+    *,
+    started_at,
+):
+    execution = ToolExecution(
+        organization_id=organization.id,
+        agent_id=agent.id,
+        tool_id=tool.id,
+        requested_by=user.id,
+        action="search",
+        resource="public-web",
+        permission_decision="allow",
+        permission_reason="grant",
+        status="running",
+        input_hash="a" * 64,
+        started_at=started_at,
+    )
+    db_session.add(execution)
+    await db_session.flush()
+
+    return execution
+
+
+@pytest.mark.asyncio
+async def test_recover_stale_executions_requires_admin(client, db_session):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    await create_running_execution(
+        db_session,
+        organization,
+        agent,
+        tool,
+        requester,
+        started_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+
+    response = await client.post(
+        executions_url(organization.id, "recover-stale"),
+        params={"older_than_seconds": 60},
+        headers=auth_headers(requester.id),
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_recover_stale_executions_fails_hung_executions(
+    client, db_session
+):
+    register_handler([])
+
+    organization, requester, agent, tool = await setup_context(db_session)
+    admin = await create_identity(db_session, organization, role="admin")
+
+    stale = await create_running_execution(
+        db_session,
+        organization,
+        agent,
+        tool,
+        requester,
+        started_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+    fresh = await create_running_execution(
+        db_session,
+        organization,
+        agent,
+        tool,
+        requester,
+        started_at=datetime.now(UTC),
+    )
+
+    response = await client.post(
+        executions_url(organization.id, "recover-stale"),
+        params={"older_than_seconds": 60},
+        headers=auth_headers(admin.id),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["recovered_count"] == 1
+    recovered = body["executions"][0]
+    assert recovered["id"] == str(stale.id)
+    assert recovered["status"] == "failed"
+    assert recovered["error_code"] == "execution_timeout"
+
+    await db_session.refresh(stale)
+    await db_session.refresh(fresh)
+    assert stale.status == "failed"
+    assert stale.completed_at is not None
+    # A recent running execution must be left untouched.
+    assert fresh.status == "running"

@@ -26,7 +26,7 @@ class OrganizationMembership(Base):
             name="uq_organization_user_membership",
         ),
         CheckConstraint(
-            "role IN ('owner', 'admin', 'member')",
+            "role IN ('owner', 'admin', 'approver', 'developer', 'viewer')",
             name="ck_membership_valid_role",
         ),
     )
@@ -53,8 +53,8 @@ class OrganizationMembership(Base):
 
     role: Mapped[str] = mapped_column(
         String(20),
-        default="member",
-        server_default="member",
+        default="viewer",
+        server_default="viewer",
         nullable=False,
     )
 

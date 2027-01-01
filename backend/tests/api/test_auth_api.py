@@ -27,7 +27,7 @@ async def test_me_without_token_returns_401():
             response = await client.get("/api/v1/auth/me")
 
         assert response.status_code == 401
-        assert response.json()["detail"] == (
+        assert response.json()["error"]["message"] == (
             "Invalid or missing authentication token."
         )
     finally:
@@ -54,7 +54,7 @@ async def test_me_with_invalid_token_returns_401():
             )
 
         assert response.status_code == 401
-        assert response.json()["detail"] == (
+        assert response.json()["error"]["message"] == (
             "Invalid or missing authentication token."
         )
     finally:
@@ -173,7 +173,7 @@ async def test_register_duplicate_email_returns_409(monkeypatch):
         )
 
     assert response.status_code == 409
-    assert response.json()["detail"] == (
+    assert response.json()["error"]["message"] == (
         "An account with this email already exists."
     )
 
@@ -229,5 +229,5 @@ async def test_login_with_wrong_password_returns_401(monkeypatch):
         )
 
     assert response.status_code == 401
-    assert response.json()["detail"] == "Invalid email or password."
+    assert response.json()["error"]["message"] == "Invalid email or password."
     assert response.headers["www-authenticate"] == "Bearer"

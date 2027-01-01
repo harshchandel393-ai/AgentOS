@@ -1,13 +1,16 @@
+import asyncio
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.approval_request import ApprovalRequest
 from app.models.organization_membership import OrganizationMembership
+from app.models.tool import Tool
 from app.models.tool_execution import ToolExecution
 from app.services.approval_service import create_approval_request
 from app.services.audit_service import record_audit_event
@@ -33,6 +36,11 @@ from app.services.execution_service.resources import (
 )
 from app.services.execution_service.schemas import ToolExecutionRequest
 from app.services.permission_engine import Effect
+from app.services.tool_registry import (
+    ToolRegistryValidationError,
+    validate_arguments_against_schema,
+)
+from app.workers.dispatcher import dispatch_handler
 
 # Audit metadata values must match the audit service allowlist pattern. The
 # client-controlled action is only recorded when it is safe to do so.
@@ -40,12 +48,22 @@ _AUDIT_SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/@-]+$")
 
 _TERMINAL_STATUSES = frozenset({"succeeded", "failed", "blocked"})
 
+# The trusted handler execution timeout. Kept as a module attribute so it can
+# be overridden in tests and bounded at the configuration layer.
+HANDLER_TIMEOUT_SECONDS = settings.HANDLER_TIMEOUT_SECONDS
+
+# Bounds for the stale-execution recovery sweep.
+MIN_RECOVERY_TIMEOUT_SECONDS = 60
+MAX_RECOVERY_TIMEOUT_SECONDS = 86_400
+MAX_RECOVERY_BATCH = 500
+
 
 class ExecutionGatewayError(Exception):
     """Base exception for execution gateway failures."""
 
 
 class ExecutionGatewayConflictError(ExecutionGatewayError):
+
     """Raised when an execution request conflicts with existing state."""
 
 
@@ -123,11 +141,30 @@ def _validate_arguments(
         ) from exc
 
 
+def _enforce_input_schema(tool: Tool, arguments: dict) -> None:
+    """Validate execution arguments against the tool's ``input_schema``.
+
+    Blueprint §8.2: ``input_schema`` defines the accepted tool arguments and
+    is validated server-side before any adapter is invoked. The stored schema
+    is untrusted data and is only compared against plain JSON values -- it is
+    never resolved, evaluated or executed.
+    """
+
+    schema = getattr(tool, "input_schema", None) or {}
+
+    try:
+        validate_arguments_against_schema(schema, arguments)
+    except ToolRegistryValidationError as exc:
+        raise ExecutionGatewayValidationError(
+            "Execution arguments do not satisfy the tool input schema."
+        ) from exc
+
+
 async def _record_execution_audit(
     db: AsyncSession,
     *,
     organization_id: UUID,
-    actor_id: UUID,
+    actor_id: UUID | None,
     execution: ToolExecution,
     event_type: str,
     outcome: str,
@@ -244,6 +281,7 @@ async def _claim_and_run(
     registration: HandlerRegistration,
     arguments: dict,
     approval_id: UUID | None = None,
+    result_sink: dict[str, object] | None = None,
 ) -> ToolExecution:
     claimed = await claim_execution(
         db,
@@ -301,9 +339,38 @@ async def _claim_and_run(
     await db.commit()
 
     try:
-        # The trusted handler runs outside of any database transaction.
-        result = await registration.handler(arguments)
+        # The trusted handler runs outside of any database transaction and is
+        # bounded by a wall-clock timeout so a hung handler can never leave
+        # the execution stuck in ``running``. The configured dispatcher may
+        # run the handler in-process or in a separate worker process.
+        result = await asyncio.wait_for(
+            dispatch_handler(
+                registration=registration,
+                arguments=arguments,
+            ),
+            timeout=HANDLER_TIMEOUT_SECONDS,
+        )
         result_metadata = validate_handler_output(result)
+
+        # Raw handler output is never persisted. It is handed back only to
+        # trusted in-process callers (the agent runtime) that explicitly
+        # request it through ``result_sink``.
+        if result_sink is not None:
+            result_sink["result"] = result
+    except TimeoutError:
+        await db.rollback()
+        return await _finalize_execution(
+            db,
+            organization_id=organization_id,
+            actor_id=actor_id,
+            execution_id=execution_id,
+            status_value="failed",
+            event_type="tool_execution.failed",
+            outcome="failure",
+            reason_code="handler_timeout",
+            error_code="handler_timeout",
+            error_message="The trusted tool handler exceeded its time limit.",
+        )
     except Exception:  # noqa: BLE001
         await db.rollback()
         return await _finalize_execution(
@@ -338,12 +405,18 @@ async def execute_tool_request(
     organization_id: UUID,
     requested_by: UUID,
     payload: ToolExecutionRequest,
+    result_sink: dict[str, object] | None = None,
 ) -> ToolExecution:
     """
     Validate, authorize, and route a tool execution request.
 
     The caller must authenticate the user and verify active organization
     membership before calling this service.
+
+    ``result_sink`` is an internal, trusted-caller-only mechanism: when
+    supplied, the raw handler output is placed under ``"result"`` for
+    authorized servers (for example the agent runtime). It is never persisted
+    or serialized to clients.
     """
     if not isinstance(payload, ToolExecutionRequest):
         raise TypeError("payload must be a ToolExecutionRequest.")
@@ -364,7 +437,7 @@ async def execute_tool_request(
 
     # Validate generic JSON safety before authorization, without resolving
     # or invoking any tool-specific handler.
-    fingerprint_arguments(payload.arguments)
+    args_hash = fingerprint_arguments(payload.arguments)
 
     input_hash = fingerprint_execution_request(
         organization_id=organization_id,
@@ -423,6 +496,12 @@ async def execute_tool_request(
     # Handlers are only resolved for ALLOW decisions. DENY and
     # REQUIRE_APPROVAL must never touch the handler registry.
     if decision.effect == Effect.ALLOW:
+        try:
+            _enforce_input_schema(tool, payload.arguments)
+        except ExecutionGatewayValidationError:
+            await db.rollback()
+            raise
+
         try:
             registration = resolve_tool_handler(tool)
         except ToolHandlerNotFoundError as exc:
@@ -492,6 +571,7 @@ async def execute_tool_request(
                 organization_id=organization_id,
                 execution_id=execution.id,
                 requested_by=requested_by,
+                args_hash=args_hash,
             )
 
             await _record_execution_audit(
@@ -545,6 +625,7 @@ async def execute_tool_request(
         from_status="pending",
         registration=registration,
         arguments=arguments,
+        result_sink=result_sink,
     )
 
 
@@ -555,6 +636,7 @@ async def continue_approved_execution(
     execution_id: UUID,
     actor_id: UUID,
     arguments: dict,
+    result_sink: dict[str, object] | None = None,
 ) -> ToolExecution:
     """Resume an execution whose approval request has been granted.
 
@@ -657,6 +739,17 @@ async def continue_approved_execution(
             "Arguments do not match the original execution request."
         )
 
+    # The approval is bound to the exact content that was previewed. A resume
+    # whose arguments hash differently can never be executed.
+    if (
+        approval.args_hash is not None
+        and approval.args_hash != fingerprint_arguments(arguments)
+    ):
+        await db.rollback()
+        raise ExecutionGatewayConflictError(
+            "Arguments do not match the approved request."
+        )
+
     try:
         _agent, tool = await load_execution_resources(
             db,
@@ -709,6 +802,7 @@ async def continue_approved_execution(
     # at re-evaluation, handled above, stops execution.
 
     try:
+        _enforce_input_schema(tool, arguments)
         registration = resolve_tool_handler(tool)
         validated_arguments = _validate_arguments(registration, arguments)
     except (ToolHandlerNotFoundError, ExecutionGatewayValidationError):
@@ -725,6 +819,12 @@ async def continue_approved_execution(
             error_message="No trusted handler is available for this tool.",
         )
 
+    # Single-use consume: the approval is spent the moment the trusted action
+    # starts, in the same transaction that claims the execution. A consumed
+    # approval can never be reused or revoked.
+    approval.status = "consumed"
+    approval.consumed_at = datetime.now(UTC)
+
     return await _claim_and_run(
         db,
         organization_id=organization_id,
@@ -734,4 +834,172 @@ async def continue_approved_execution(
         registration=registration,
         arguments=validated_arguments,
         approval_id=approval.id,
+        result_sink=result_sink,
     )
+
+
+async def list_executions(
+    db: AsyncSession,
+    *,
+    organization_id: UUID,
+    status: str | None = None,
+    agent_id: UUID | None = None,
+    tool_id: UUID | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
+    cursor: tuple[datetime, UUID] | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[ToolExecution]:
+    """Return organization-scoped executions with stable ordering.
+
+    Results are ordered by ``created_at`` then ``id`` (both descending) so
+    pagination is deterministic even when multiple executions share a
+    timestamp. When ``cursor`` is supplied, keyset pagination is used and
+    ``offset`` is ignored. The caller is responsible for authentication and
+    validating the pagination and filter bounds.
+    """
+
+    query = select(ToolExecution).where(
+        ToolExecution.organization_id == organization_id
+    )
+
+    if status is not None:
+        query = query.where(ToolExecution.status == status)
+
+    if agent_id is not None:
+        query = query.where(ToolExecution.agent_id == agent_id)
+
+    if tool_id is not None:
+        query = query.where(ToolExecution.tool_id == tool_id)
+
+    if created_after is not None:
+        query = query.where(ToolExecution.created_at >= created_after)
+
+    if created_before is not None:
+        query = query.where(ToolExecution.created_at <= created_before)
+
+    if cursor is not None:
+        cursor_created_at, cursor_id = cursor
+        query = query.where(
+            or_(
+                ToolExecution.created_at < cursor_created_at,
+                and_(
+                    ToolExecution.created_at == cursor_created_at,
+                    ToolExecution.id < cursor_id,
+                ),
+            )
+        )
+
+    query = query.order_by(
+        ToolExecution.created_at.desc(),
+        ToolExecution.id.desc(),
+    ).limit(limit)
+
+    if cursor is None:
+        query = query.offset(offset)
+
+    result = await db.scalars(query)
+    return list(result.all())
+
+
+async def recover_stale_executions(
+    db: AsyncSession,
+    *,
+    organization_id: UUID,
+    actor_id: UUID | None,
+    older_than_seconds: int = 900,
+    limit: int = 100,
+) -> list[ToolExecution]:
+    """Fail executions stuck in ``running`` past the stale timeout.
+
+    A worker that crashes after claiming an execution leaves the row in
+    ``running`` forever. This sweep conditionally transitions such rows to
+    ``failed``. The conditional ``WHERE status = 'running'`` guarantees the
+    update can never clobber an execution another worker has already
+    finished.
+    """
+
+    if not isinstance(older_than_seconds, int):
+        raise TypeError("older_than_seconds must be an integer.")
+
+    if not (
+        MIN_RECOVERY_TIMEOUT_SECONDS
+        <= older_than_seconds
+        <= MAX_RECOVERY_TIMEOUT_SECONDS
+    ):
+        raise ValueError(
+            "Stale timeout must be between "
+            f"{MIN_RECOVERY_TIMEOUT_SECONDS} and "
+            f"{MAX_RECOVERY_TIMEOUT_SECONDS} seconds."
+        )
+
+    if not isinstance(limit, int) or not 1 <= limit <= MAX_RECOVERY_BATCH:
+        raise ValueError(
+            f"Recovery batch size must be between 1 and {MAX_RECOVERY_BATCH}."
+        )
+
+    cutoff = datetime.now(UTC) - timedelta(seconds=older_than_seconds)
+
+    candidates = (
+        await db.scalars(
+            select(ToolExecution.id)
+            .where(
+                ToolExecution.organization_id == organization_id,
+                ToolExecution.status == "running",
+                ToolExecution.started_at.is_not(None),
+                ToolExecution.started_at < cutoff,
+            )
+            .order_by(ToolExecution.started_at)
+            .limit(limit)
+        )
+    ).all()
+
+    recovered: list[ToolExecution] = []
+
+    for execution_id in candidates:
+        result = await db.execute(
+            update(ToolExecution)
+            .where(
+                ToolExecution.id == execution_id,
+                ToolExecution.organization_id == organization_id,
+                ToolExecution.status == "running",
+            )
+            .values(
+                status="failed",
+                error_code="execution_timeout",
+                error_message=(
+                    "Execution was failed after exceeding the stale timeout."
+                ),
+                completed_at=datetime.now(UTC),
+            )
+        )
+
+        if result.rowcount != 1:
+            # A live worker finished the execution between the scan and the
+            # update; leave it untouched.
+            continue
+
+        execution = await _load_execution(
+            db,
+            organization_id=organization_id,
+            execution_id=execution_id,
+        )
+
+        if execution is None:
+            continue
+
+        await _record_execution_audit(
+            db,
+            organization_id=organization_id,
+            actor_id=actor_id,
+            execution=execution,
+            event_type="tool_execution.failed",
+            outcome="failure",
+            reason_code="execution_timeout",
+        )
+
+        recovered.append(execution)
+
+    await db.commit()
+    return recovered

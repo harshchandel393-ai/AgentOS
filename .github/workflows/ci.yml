@@ -1,0 +1,136 @@
+name: CI
+
+# Lint, test and build validation only. No deployment or publishing jobs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: the workflow only needs to read the repository.
+permissions:
+  contents: read
+
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend — ruff + pytest
+    runs-on: ubuntu-latest
+
+    # Isolated, throw-away PostgreSQL. The database name MUST be
+    # `agentos_test_db`; the test suite refuses to run against anything else
+    # (see backend/tests/conftest.py). `agentos_db` is never used in CI.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentos
+          POSTGRES_PASSWORD: agentos
+          POSTGRES_DB: agentos_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agentos -d agentos_test_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # `DATABASE_URL` satisfies the application settings; `AGENTOS_DATABASE_URL`
+      # is what the tests and Alembic consume.
+      DATABASE_URL: postgresql+psycopg://agentos:agentos@localhost:5432/agentos_test_db
+      AGENTOS_DATABASE_URL: postgresql+psycopg://agentos:agentos@localhost:5432/agentos_test_db
+      # Ephemeral test-only signing key. Never a real secret.
+      JWT_SECRET_KEY: ci-not-a-real-secret-do-not-use-anywhere-else
+      ENVIRONMENT: test
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.14.0"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Sync dependencies (locked)
+        run: uv sync --frozen
+
+      - name: Ruff
+        run: uv run ruff check app tests migrations
+
+      - name: Apply migrations to the isolated CI test database
+        run: uv run alembic upgrade head
+
+      - name: Tests
+        run: uv run pytest -q
+
+  frontend:
+    name: Frontend — lint + typecheck + build
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies (locked)
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Production build
+        run: npm run build
+        env:
+          # Server-only variable used by the BFF proxy. Not a secret and never
+          # exposed to the browser.
+          BACKEND_API_URL: http://127.0.0.1:8000
+
+  docker:
+    name: Docker — image build validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Build only (no push): validates that both Dockerfiles build cleanly.
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: false
+          tags: agentos-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: false
+          tags: agentos-frontend:ci
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend

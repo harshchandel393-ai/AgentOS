@@ -18,6 +18,7 @@ class HandlerNotFoundError(HandlerError):
 class HandlerRegistration:
     handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
     argument_model: type[BaseModel]
+    name: str = ""
 
 
 _HANDLERS: dict[str, HandlerRegistration] = {}
@@ -71,6 +72,7 @@ def register_handler(
     _HANDLERS[normalized_name] = HandlerRegistration(
         handler=handler,
         argument_model=argument_model,
+        name=normalized_name,
     )
 
 
